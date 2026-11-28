@@ -599,18 +599,26 @@ static int gunyah_gup_share_parcel(struct gunyah_vm *ghvm,
 	}
 	parcel->mem_entries[entries].size = entry_size;
 	parcel->n_mem_entries = entries + 1;
-	/* DiamaneOS: the piece limits of the VM and of all VMs (vm_mgr_pool_mem.c) */
+	/* DiamaneOS: the piece and stage-2 L3 limits of the VM and of all VMs (vm_mgr_pool_mem.c) */
 	if (IS_ENABLED(CONFIG_GUNYAH_LEND_UPFRONT)) {
 		ret = gunyah_vm_pieces_take(ghvm, *gfn, parcel->n_mem_entries);
 		if (ret)
 			goto free_mem_entries;
+		ret = gunyah_vm_l3_take(ghvm, *gfn, parcel);
+		if (ret) {
+			gunyah_vm_pieces_give(ghvm, parcel->n_mem_entries);
+			goto free_mem_entries;
+		}
 	}
 	ret = gunyah_rm_mem_share(ghvm->rm, parcel, &owner);
-	/* DiamaneOS: pieces the hypervisor may hold stay counted (vm_mgr_pool_mem.c) */
-	if (owner == GUNYAH_RM_MEM_HOST)
+	/* DiamaneOS: pieces and stage-2 L3 tables the hypervisor may hold stay counted */
+	if (owner == GUNYAH_RM_MEM_HOST) {
 		gunyah_vm_pieces_give(ghvm, parcel->n_mem_entries);
-	else if (owner == GUNYAH_RM_MEM_UNKNOWN)
+		gunyah_vm_l3_give(*gfn, parcel);
+	} else if (owner == GUNYAH_RM_MEM_UNKNOWN) {
 		gunyah_vm_pieces_uncertain(ghvm, parcel->n_mem_entries);
+		gunyah_vm_l3_uncertain(*gfn, parcel);
+	}
 	/* DiamaneOS: up-front lends log their piece counts */
 	if (IS_ENABLED(CONFIG_GUNYAH_LEND_UPFRONT))
 		dev_info(ghvm->parent, "%s gfn %llx: %llu pages in %zu pieces, %u for the whole VM, %u for all VMs, ret %d\n",
@@ -854,8 +862,10 @@ static int gunyah_gup_reclaim_parcel(struct gunyah_vm *ghvm,
 		}
 	}
 
-	if (IS_ENABLED(CONFIG_GUNYAH_LEND_UPFRONT))
+	if (IS_ENABLED(CONFIG_GUNYAH_LEND_UPFRONT)) {
 		gunyah_vm_pieces_give(ghvm, parcel->n_mem_entries);
+		gunyah_vm_l3_give(vm_parcel->start, parcel);
+	}
 	parcel->mem_handle = GUNYAH_MEM_HANDLE_INVAL;
 	kvfree(parcel->mem_entries);
 	kfree(parcel->acl_entries);
