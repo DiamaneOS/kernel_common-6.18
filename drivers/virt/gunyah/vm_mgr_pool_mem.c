@@ -37,9 +37,10 @@
  * With GUNYAH_VM_POOL_MEM_ORDINARY the same kind of file holds ordinary memory
  * instead, for a VM the pool has no room for: taken from the page allocator in
  * the largest blocks it has, the largest order that fits first and smaller ones
- * after (one light compaction at most), so the VM still comes in few pieces. Its
- * pieces are counted once it is made, and a file whose pieces would take all
- * VMs past vm_pieces_max is refused with ENOSPC.
+ * after (one light compaction at most at pageblock order), so the VM still
+ * comes in few pieces and few stage-2 L3 tables. Its pieces and stage-2 L3
+ * tables are counted once it is made, and a file that would take all VMs past
+ * vm_pieces_max or vm_l3_max is refused with ENOSPC.
  *
  * The decode service's VM is the one VM of GUNYAH_VM_POOL_MAX_FILE. While no
  * file of that size is held (that VM restarts, or has not started yet), a
@@ -47,13 +48,13 @@
  * other VMs (cards and OBB images) never take that VM's room. reserved_bytes
  * shows what is held back now.
  *
- * The same directory has the piece counts of all VMs together: vm_pieces, the
- * physically separate pieces the hypervisor holds or may hold now in parcels
- * lent or shared to any VM, pool or ordinary memory, and vm_pieces_max, the
- * most it may hold. vm_pieces_uncertain is the part of vm_pieces in parcels
- * whose owner is unknown or that outlived their VM: no reclaim can confirm
- * them later, so they stay counted until the next boot. Root may change
- * vm_pieces_max, for tests.
+ * The same directory has the resource counts of all VMs together: vm_pieces
+ * and vm_pieces_max for physically separate pieces, and vm_l3_tables and
+ * vm_l3_max for ARM64 stage-2 L3 page tables (HLOS 2 MiB splits plus guest
+ * 2 MiB L3 tables) held or possibly held by the hypervisor. vm_pieces_uncertain
+ * and vm_l3_uncertain are the parts in parcels whose owner is unknown or that
+ * outlived their VM: no reclaim can confirm them later, so they stay counted
+ * until the next boot. Root may change vm_pieces_max and vm_l3_max, for tests.
  */
 
 #define pr_fmt(fmt) "gunyah_vm_pool: " fmt
@@ -70,6 +71,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/xarray.h>
 
 #include "vm_mgr_pool.h"
 
@@ -95,6 +97,20 @@
  * boot, root may change it in vm_pieces_max, and callers read it there.
  */
 #define GUNYAH_VM_PIECES_MAX		10000
+
+/*
+ * Stage-2 L3 page tables all VMs together may require in the hypervisor heap.
+ * Each sub-2 MiB physical piece splits its containing 2 MiB block in HLOS
+ * stage-2 (1 L3 table per distinct physical 2 MiB frame), and each 2 MiB guest
+ * physical block not backed by a single aligned 2 MiB block needs 1 L3 table
+ * in the guest stage-2. On FP6 firmware 16.115.0, VM_START refuses with RM
+ * error 2 (NORESOURCE) once total HLOS + guest L3 tables reach about 2071 to
+ * 2415, even when piece count is under 9000. Running into VM_START NORESOURCE
+ * does not harm running VMs, reclaim or other HLOS qcom_scm_assign_mem users,
+ * so 1800 leaves about 270 tables (1 MiB of hyp_mem) for multi-VM variance and
+ * other drivers while fitting the 12-VM product worst case on fragmented RAM.
+ */
+#define GUNYAH_VM_L3_MAX		1800
 
 struct gunyah_vm_pool {
 	struct miscdevice miscdev;
@@ -130,6 +146,15 @@ static atomic64_t gunyah_vm_ordinary_lost_bytes = ATOMIC64_INIT(0);
 /* Only the boot value: the pool's vm_pieces_max file reads and changes it later. */
 module_param_named(vm_pieces_max, gunyah_vm_pieces_max, uint, 0);
 MODULE_PARM_DESC(vm_pieces_max, "Pieces all VMs together may hold (default 10000)");
+
+static DEFINE_MUTEX(gunyah_vm_l3_lock);
+static DEFINE_XARRAY(gunyah_vm_hlos_2m);
+static u32 gunyah_vm_hlos_l3;
+static u32 gunyah_vm_guest_l3;
+static u32 gunyah_vm_l3_lost;
+static u32 gunyah_vm_l3_max = GUNYAH_VM_L3_MAX;
+module_param_named(vm_l3_max, gunyah_vm_l3_max, uint, 0);
+MODULE_PARM_DESC(vm_l3_max, "Stage-2 L3 tables all VMs together may hold (default 1800)");
 
 /*
  * Counts a parcel of @n pieces at @gfn before it is lent or shared, or refuses
@@ -202,6 +227,194 @@ void gunyah_vm_pieces_uncertain(struct gunyah_vm *ghvm, size_t n)
 void gunyah_vm_ordinary_lost(u64 bytes)
 {
 	atomic64_add(bytes, &gunyah_vm_ordinary_lost_bytes);
+}
+
+static u32 gunyah_parcel_guest_l3(u64 gfn, const struct gunyah_rm_mem_parcel *parcel)
+{
+	u64 gpa = gfn << PAGE_SHIFT;
+	u64 last = U64_MAX;
+	u32 count = 0;
+	size_t i;
+
+	for (i = 0; i < parcel->n_mem_entries; i++) {
+		u64 pa = le64_to_cpu(parcel->mem_entries[i].phys_addr);
+		u64 sz = le64_to_cpu(parcel->mem_entries[i].size);
+
+		if (!sz)
+			continue;
+		if (!((gpa | pa) & (SZ_2M - 1)) && sz >= SZ_2M) {
+			u64 aligned = sz & ~(SZ_2M - 1);
+
+			gpa += aligned;
+			sz -= aligned;
+		}
+		if (sz) {
+			u64 b = gpa >> GUNYAH_VM_POOL_SHIFT;
+			u64 e = (gpa + sz - 1) >> GUNYAH_VM_POOL_SHIFT;
+
+			if (b == last)
+				b++;
+			if (b <= e) {
+				count += (u32)(e - b + 1);
+				last = e;
+			}
+			gpa += sz;
+		}
+	}
+	return count;
+}
+
+static void gunyah_hlos_2m_dec(u64 frame)
+{
+	void *entry = xa_load(&gunyah_vm_hlos_2m, frame);
+	unsigned long ref = entry ? xa_to_value(entry) : 0;
+
+	if (ref <= 1) {
+		xa_erase(&gunyah_vm_hlos_2m, frame);
+		if (ref == 1 && gunyah_vm_hlos_l3)
+			gunyah_vm_hlos_l3--;
+	} else {
+		xa_store(&gunyah_vm_hlos_2m, frame, xa_mk_value(ref - 1), GFP_KERNEL);
+	}
+}
+
+int gunyah_vm_l3_take(struct gunyah_vm *ghvm, u64 gfn,
+		      const struct gunyah_rm_mem_parcel *parcel)
+{
+	u32 guest = gunyah_parcel_guest_l3(gfn, parcel);
+	u32 max, hlos_before, total;
+	u64 f = 0;
+	size_t i;
+	int ret = 0;
+
+	mutex_lock(&gunyah_vm_l3_lock);
+	max = READ_ONCE(gunyah_vm_l3_max);
+	hlos_before = gunyah_vm_hlos_l3;
+
+	for (i = 0; i < parcel->n_mem_entries; i++) {
+		u64 pa = le64_to_cpu(parcel->mem_entries[i].phys_addr);
+		u64 sz = le64_to_cpu(parcel->mem_entries[i].size);
+		u64 end_f;
+
+		if (!sz || !((pa | sz) & (SZ_2M - 1)))
+			continue;
+		end_f = (pa + sz - 1) >> GUNYAH_VM_POOL_SHIFT;
+		for (f = pa >> GUNYAH_VM_POOL_SHIFT; f <= end_f; f++) {
+			void *entry = xa_load(&gunyah_vm_hlos_2m, f);
+			unsigned long ref = entry ? xa_to_value(entry) : 0;
+			int err;
+
+			if (ref == LONG_MAX) {
+				ret = -EOVERFLOW;
+				goto rollback_cur;
+			}
+			err = xa_err(xa_store(&gunyah_vm_hlos_2m, f,
+					      xa_mk_value(ref + 1), GFP_KERNEL));
+			if (err) {
+				ret = err;
+				goto rollback_cur;
+			}
+			if (ref == 0)
+				gunyah_vm_hlos_l3++;
+		}
+	}
+
+	total = gunyah_vm_hlos_l3 + gunyah_vm_guest_l3 + guest;
+	if (total > max) {
+		u32 added_hlos = gunyah_vm_hlos_l3 - hlos_before;
+
+		ret = -E2BIG;
+		i = parcel->n_mem_entries;
+		dev_warn(ghvm->parent,
+			 "VM memory at gfn %llx needs %u stage-2 L3 tables (%u for all VMs), more than %u: not lent\n",
+			 gfn, added_hlos + guest, total, max);
+		goto rollback_prev;
+	}
+
+	gunyah_vm_guest_l3 += guest;
+	mutex_unlock(&gunyah_vm_l3_lock);
+	return 0;
+
+rollback_cur:
+	{
+		u64 pa = le64_to_cpu(parcel->mem_entries[i].phys_addr);
+		u64 u;
+
+		for (u = pa >> GUNYAH_VM_POOL_SHIFT; u < f; u++)
+			gunyah_hlos_2m_dec(u);
+	}
+rollback_prev:
+	while (i--) {
+		u64 pa = le64_to_cpu(parcel->mem_entries[i].phys_addr);
+		u64 sz = le64_to_cpu(parcel->mem_entries[i].size);
+		u64 u, end_u;
+
+		if (!sz || !((pa | sz) & (SZ_2M - 1)))
+			continue;
+		end_u = (pa + sz - 1) >> GUNYAH_VM_POOL_SHIFT;
+		for (u = pa >> GUNYAH_VM_POOL_SHIFT; u <= end_u; u++)
+			gunyah_hlos_2m_dec(u);
+	}
+	mutex_unlock(&gunyah_vm_l3_lock);
+	return ret;
+}
+
+void gunyah_vm_l3_give(u64 gfn, const struct gunyah_rm_mem_parcel *parcel)
+{
+	u32 guest = gunyah_parcel_guest_l3(gfn, parcel);
+	size_t i;
+
+	mutex_lock(&gunyah_vm_l3_lock);
+	for (i = 0; i < parcel->n_mem_entries; i++) {
+		u64 pa = le64_to_cpu(parcel->mem_entries[i].phys_addr);
+		u64 sz = le64_to_cpu(parcel->mem_entries[i].size);
+		u64 f, end_f;
+
+		if (!sz || !((pa | sz) & (SZ_2M - 1)))
+			continue;
+		end_f = (pa + sz - 1) >> GUNYAH_VM_POOL_SHIFT;
+		for (f = pa >> GUNYAH_VM_POOL_SHIFT; f <= end_f; f++)
+			gunyah_hlos_2m_dec(f);
+	}
+	gunyah_vm_guest_l3 = gunyah_vm_guest_l3 >= guest ? gunyah_vm_guest_l3 - guest : 0;
+	mutex_unlock(&gunyah_vm_l3_lock);
+}
+
+u32 gunyah_vm_l3_all(void)
+{
+	u32 total;
+
+	mutex_lock(&gunyah_vm_l3_lock);
+	total = gunyah_vm_hlos_l3 + gunyah_vm_guest_l3;
+	mutex_unlock(&gunyah_vm_l3_lock);
+	return total;
+}
+
+void gunyah_vm_l3_uncertain(u64 gfn, const struct gunyah_rm_mem_parcel *parcel)
+{
+	u32 guest = gunyah_parcel_guest_l3(gfn, parcel);
+	u64 last = U64_MAX;
+	u32 hlos = 0;
+	size_t i;
+
+	for (i = 0; i < parcel->n_mem_entries; i++) {
+		u64 pa = le64_to_cpu(parcel->mem_entries[i].phys_addr);
+		u64 sz = le64_to_cpu(parcel->mem_entries[i].size);
+		u64 f, end_f;
+
+		if (!sz || !((pa | sz) & (SZ_2M - 1)))
+			continue;
+		end_f = (pa + sz - 1) >> GUNYAH_VM_POOL_SHIFT;
+		for (f = pa >> GUNYAH_VM_POOL_SHIFT; f <= end_f; f++) {
+			if (f != last) {
+				hlos++;
+				last = f;
+			}
+		}
+	}
+	mutex_lock(&gunyah_vm_l3_lock);
+	WRITE_ONCE(gunyah_vm_l3_lost, gunyah_vm_l3_lost + guest + hlos);
+	mutex_unlock(&gunyah_vm_l3_lock);
 }
 
 /* The memory of one VM: a file made by GH_ANDROID_CREATE_POOL_MEM_FD. */
@@ -378,11 +591,11 @@ static void gunyah_vm_ordinary_free(struct gunyah_vm_pool_mem *mem, unsigned lon
  * Fills @mem (nr_blocks pages) from the page allocator in the largest blocks it
  * has: the largest order that fits what is still needed, one order lower each
  * time an order is not had, never higher again. Orders above 0 are asked without
- * direct reclaim. The first time an order of a pageblock or more is not had, it is
- * asked once more with a light direct compaction, once per file. Order 0 may
- * reclaim but fails rather than wake the OOM killer (-ENOMEM: the caller's start
- * fails or waits, nothing is killed for it). Each block is split into its pages,
- * which the file records. All or nothing.
+ * direct reclaim. The first time pageblock_order (2 MiB, which needs no stage-2
+ * L3 table) is not had, it is asked once more with a light direct compaction,
+ * once per file. Order 0 may reclaim but fails rather than wake the OOM killer
+ * (-ENOMEM: the caller's start fails or waits, nothing is killed for it). Each
+ * block is split into its pages, which the file records. All or nothing.
  */
 static int gunyah_vm_ordinary_alloc(struct gunyah_vm_pool_mem *mem, unsigned int *top)
 {
@@ -397,7 +610,7 @@ static int gunyah_vm_ordinary_alloc(struct gunyah_vm_pool_mem *mem, unsigned int
 	while (done < mem->nr_blocks) {
 		order = min_t(unsigned int, order, ilog2(mem->nr_blocks - done));
 		page = alloc_pages(order ? fast : last, order);
-		if (!page && order >= pageblock_order && !compacted) {
+		if (!page && order == pageblock_order && !compacted) {
 			compacted = true;
 			gunyah_vm_ordinary_compactions++;
 			page = alloc_pages(GFP_HIGHUSER | __GFP_ZERO | __GFP_NOWARN | __GFP_NORETRY, order);
@@ -431,6 +644,66 @@ static bool gunyah_vm_pieces_fit(size_t pieces)
 	return fit;
 }
 
+/* Whether an ordinary-memory file fits the stage-2 L3 table budget of all VMs now. */
+static bool gunyah_vm_ordinary_l3_fit(const struct gunyah_vm_pool_mem *mem,
+				      u32 *need_out, u32 *held_out)
+{
+	u64 gpa = 0, last_g = U64_MAX;
+	u32 guest = 0, hlos = 0, held, max;
+	struct xarray seen;
+	unsigned long i = 0;
+
+	xa_init(&seen);
+	mutex_lock(&gunyah_vm_l3_lock);
+	while (i < mem->nr_blocks) {
+		phys_addr_t pa = mem->block[i];
+		u64 sz = BIT_ULL(mem->shift);
+
+		i++;
+		while (i < mem->nr_blocks && mem->block[i] == pa + sz) {
+			sz += BIT_ULL(mem->shift);
+			i++;
+		}
+		if ((pa | sz) & (SZ_2M - 1)) {
+			u64 f, end_f = (pa + sz - 1) >> GUNYAH_VM_POOL_SHIFT;
+
+			for (f = pa >> GUNYAH_VM_POOL_SHIFT; f <= end_f; f++) {
+				if (!xa_load(&gunyah_vm_hlos_2m, f) && !xa_load(&seen, f)) {
+					if (!xa_err(xa_store(&seen, f, xa_mk_value(1), GFP_KERNEL)))
+						hlos++;
+					else
+						hlos++;
+				}
+			}
+		}
+		if (!((gpa | pa) & (SZ_2M - 1)) && sz >= SZ_2M) {
+			u64 aligned = sz & ~(SZ_2M - 1);
+
+			gpa += aligned;
+			sz -= aligned;
+		}
+		if (sz) {
+			u64 b = gpa >> GUNYAH_VM_POOL_SHIFT;
+			u64 e = (gpa + sz - 1) >> GUNYAH_VM_POOL_SHIFT;
+
+			if (b == last_g)
+				b++;
+			if (b <= e) {
+				guest += (u32)(e - b + 1);
+				last_g = e;
+			}
+			gpa += sz;
+		}
+	}
+	held = gunyah_vm_hlos_l3 + gunyah_vm_guest_l3;
+	max = READ_ONCE(gunyah_vm_l3_max);
+	mutex_unlock(&gunyah_vm_l3_lock);
+	xa_destroy(&seen);
+	*need_out = guest + hlos;
+	*held_out = held;
+	return (u64)held + guest + hlos <= max;
+}
+
 /* The file of @mem (filled) as a new descriptor, or a negative error with @mem left to the caller. */
 static int gunyah_vm_pool_mem_install(struct gunyah_vm_pool_mem *mem)
 {
@@ -460,6 +733,7 @@ static long gunyah_vm_ordinary_create_mem_fd(u64 size)
 {
 	struct gunyah_vm_pool_mem *mem;
 	unsigned int top;
+	u32 l3_need, l3_held;
 	size_t pieces;
 	int fd, ret;
 
@@ -482,6 +756,12 @@ static long gunyah_vm_ordinary_create_mem_fd(u64 size)
 	if (!gunyah_vm_pieces_fit(pieces)) {
 		pr_info("%llu MiB of ordinary memory in %zu pieces would pass the %u pieces of all VMs (%u held): refused\n",
 			size >> 20, pieces, gunyah_vm_pieces_max, gunyah_vm_pieces_all());
+		ret = -ENOSPC;
+		goto free;
+	}
+	if (!gunyah_vm_ordinary_l3_fit(mem, &l3_need, &l3_held)) {
+		pr_info("%llu MiB of ordinary memory in %u stage-2 L3 tables would pass the %u stage-2 L3 tables of all VMs (%u held): refused\n",
+			size >> 20, l3_need, READ_ONCE(gunyah_vm_l3_max), l3_held);
 		ret = -ENOSPC;
 		goto free;
 	}
@@ -690,6 +970,40 @@ static ssize_t vm_pieces_max_store(struct device *dev, struct device_attribute *
 }
 static DEVICE_ATTR_RW(vm_pieces_max);
 
+static ssize_t vm_l3_tables_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", gunyah_vm_l3_all());
+}
+static DEVICE_ATTR_RO(vm_l3_tables);
+
+static ssize_t vm_l3_uncertain_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(gunyah_vm_l3_lost));
+}
+static DEVICE_ATTR_RO(vm_l3_uncertain);
+
+static ssize_t vm_l3_max_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(gunyah_vm_l3_max));
+}
+
+static ssize_t vm_l3_max_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	u32 max;
+	int ret;
+
+	ret = kstrtou32(buf, 10, &max);
+	if (ret)
+		return ret;
+	mutex_lock(&gunyah_vm_l3_lock);
+	WRITE_ONCE(gunyah_vm_l3_max, max);
+	mutex_unlock(&gunyah_vm_l3_lock);
+	pr_info("all VMs may hold %u stage-2 L3 tables (default %u)\n", max, GUNYAH_VM_L3_MAX);
+	return count;
+}
+static DEVICE_ATTR_RW(vm_l3_max);
+
 static struct attribute *gunyah_vm_pool_attrs[] = {
 	&dev_attr_size_bytes.attr,
 	&dev_attr_free_bytes.attr,
@@ -699,6 +1013,9 @@ static struct attribute *gunyah_vm_pool_attrs[] = {
 	&dev_attr_vm_pieces.attr,
 	&dev_attr_vm_pieces_uncertain.attr,
 	&dev_attr_vm_pieces_max.attr,
+	&dev_attr_vm_l3_tables.attr,
+	&dev_attr_vm_l3_uncertain.attr,
+	&dev_attr_vm_l3_max.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(gunyah_vm_pool);
@@ -835,6 +1152,11 @@ int gunyah_vm_pool_share_parcel(struct gunyah_vm *ghvm, struct gunyah_vm_parcel 
 	ret = gunyah_vm_pieces_take(ghvm, *gfn, n);
 	if (ret)
 		goto free_mem_entries;
+	ret = gunyah_vm_l3_take(ghvm, *gfn, parcel);
+	if (ret) {
+		gunyah_vm_pieces_give(ghvm, n);
+		goto free_mem_entries;
+	}
 
 	mutex_lock(&mem->lock);
 	ret = gunyah_rm_mem_share(ghvm->rm, parcel, &owner);
@@ -845,10 +1167,13 @@ int gunyah_vm_pool_share_parcel(struct gunyah_vm *ghvm, struct gunyah_vm_parcel 
 		b->quarantined = true;
 	}
 	mutex_unlock(&mem->lock);
-	if (owner == GUNYAH_RM_MEM_HOST)
+	if (owner == GUNYAH_RM_MEM_HOST) {
 		gunyah_vm_pieces_give(ghvm, n);
-	else if (owner == GUNYAH_RM_MEM_UNKNOWN)
+		gunyah_vm_l3_give(*gfn, parcel);
+	} else if (owner == GUNYAH_RM_MEM_UNKNOWN) {
 		gunyah_vm_pieces_uncertain(ghvm, n);
+		gunyah_vm_l3_uncertain(*gfn, parcel);
+	}
 	if (ret && owner != GUNYAH_RM_MEM_HOST)
 		dev_err(ghvm->parent, "%s of %llu MiB from the pool ended with %d, the hypervisor %s it: the blocks are quarantined\n",
 			how, gunyah_gfn_to_gpa(*nr) >> 20, ret,
@@ -912,6 +1237,7 @@ int gunyah_vm_pool_reclaim_parcel(struct gunyah_vm *ghvm, struct gunyah_vm_parce
 	}
 
 	gunyah_vm_pieces_give(ghvm, parcel->n_mem_entries);
+	gunyah_vm_l3_give(vm_parcel->start, parcel);
 	parcel->mem_handle = GUNYAH_MEM_HANDLE_INVAL;
 	kvfree(parcel->mem_entries);
 	parcel->mem_entries = NULL;
