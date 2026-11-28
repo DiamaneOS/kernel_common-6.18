@@ -82,19 +82,19 @@
 
 /*
  * The pieces all VMs together may hold by default. The FP6 resource manager
- * (firmware 16.115.0) refuses VM_START (RM error 2, crosvm ENODEV) once the
- * parcels lent and shared to all running VMs pass a budget, whichever VM's
- * start passes it. Beside the decode service's VM, which holds 700 to 1500
- * pieces itself, test VMs of 15778 + 3397 pieces started and 8431 + 13216 were
- * refused, so the budget is about 19900 to 22300 in all. 19000 in all, the
- * decode service's VM counted, stays below every total that started. A lend or
+ * (firmware 16.115.0) refuses VM_START (RM error 2, crosvm ENODEV) when the
+ * hypervisor heap runs out across lent pieces, stage-2 page-table splits and
+ * per-VM state. With only 2 to 3 VMs it accepts about 18200 to 21200 pieces,
+ * but with 8 to 16 concurrent VMs it refuses as low as 14211 pieces (8 VMs)
+ * and 15874 pieces (14 VMs), and 10328 pieces across 16 VMs. 10000 in all
+ * leaves roughly a 30 percent margin below the lowest multi-VM refusal while
+ * keeping more than 30x headroom above the 12-VM product maximum. A lend or
  * share that would pass the limit is refused here before it is sent, so the
- * start fails at once with E2BIG. Another firmware may need another value:
- * gunyah_rsc_mgr.vm_pieces_max= on the kernel command line sets it at boot,
- * root may change it in vm_pieces_max, and everything that plans VM starts
- * reads it there.
+ * start fails at once with E2BIG (or ENOSPC for ordinary blocks). Another
+ * firmware may need another value: gunyah_rsc_mgr.vm_pieces_max= sets it at
+ * boot, root may change it in vm_pieces_max, and callers read it there.
  */
-#define GUNYAH_VM_PIECES_MAX		19000
+#define GUNYAH_VM_PIECES_MAX		10000
 
 struct gunyah_vm_pool {
 	struct miscdevice miscdev;
@@ -129,7 +129,7 @@ static u32 gunyah_vm_pieces_max = GUNYAH_VM_PIECES_MAX;
 static atomic64_t gunyah_vm_ordinary_lost_bytes = ATOMIC64_INIT(0);
 /* Only the boot value: the pool's vm_pieces_max file reads and changes it later. */
 module_param_named(vm_pieces_max, gunyah_vm_pieces_max, uint, 0);
-MODULE_PARM_DESC(vm_pieces_max, "Pieces all VMs together may hold (default 19000)");
+MODULE_PARM_DESC(vm_pieces_max, "Pieces all VMs together may hold (default 10000)");
 
 /*
  * Counts a parcel of @n pieces at @gfn before it is lent or shared, or refuses
