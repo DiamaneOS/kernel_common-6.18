@@ -22,6 +22,11 @@ int gunyah_vm_pool_reclaim_parcel(struct gunyah_vm *ghvm, struct gunyah_vm_parce
 				  struct gunyah_vm_binding *b);
 int gunyah_vm_pieces_take(struct gunyah_vm *ghvm, u64 gfn, size_t n);
 void gunyah_vm_pieces_give(struct gunyah_vm *ghvm, size_t n);
+int gunyah_vm_l3_take(struct gunyah_vm *ghvm, u64 gfn,
+		      const struct gunyah_rm_mem_parcel *parcel);
+void gunyah_vm_l3_give(u64 gfn, const struct gunyah_rm_mem_parcel *parcel);
+u32 gunyah_vm_l3_all(void);
+void gunyah_vm_l3_uncertain(u64 gfn, const struct gunyah_rm_mem_parcel *parcel);
 u32 gunyah_vm_pieces_all(void);
 void gunyah_vm_pieces_uncertain(struct gunyah_vm *ghvm, size_t n);
 void gunyah_vm_ordinary_lost(u64 bytes);
@@ -62,6 +67,21 @@ static inline int gunyah_vm_pieces_take(struct gunyah_vm *ghvm, u64 gfn, size_t 
 	return 0;
 }
 static inline void gunyah_vm_pieces_give(struct gunyah_vm *ghvm, size_t n)
+{
+}
+static inline int gunyah_vm_l3_take(struct gunyah_vm *ghvm, u64 gfn,
+				    const struct gunyah_rm_mem_parcel *parcel)
+{
+	return 0;
+}
+static inline void gunyah_vm_l3_give(u64 gfn, const struct gunyah_rm_mem_parcel *parcel)
+{
+}
+static inline u32 gunyah_vm_l3_all(void)
+{
+	return 0;
+}
+static inline void gunyah_vm_l3_uncertain(u64 gfn, const struct gunyah_rm_mem_parcel *parcel)
 {
 }
 static inline u32 gunyah_vm_pieces_all(void)

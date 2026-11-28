@@ -293,6 +293,12 @@ static int gunyah_mem_test_init(struct kunit *test)
 	gunyah_vm_pieces = 0;
 	gunyah_vm_pieces_lost = 0;
 	gunyah_vm_pieces_max = GUNYAH_VM_PIECES_MAX;
+	xa_destroy(&gunyah_vm_hlos_2m);
+	xa_init(&gunyah_vm_hlos_2m);
+	gunyah_vm_hlos_l3 = 0;
+	gunyah_vm_guest_l3 = 0;
+	gunyah_vm_l3_lost = 0;
+	gunyah_vm_l3_max = GUNYAH_VM_L3_MAX;
 	atomic64_set(&gunyah_vm_ordinary_lost_bytes, 0);
 	return gunyah_rm_register_platform_ops(&qcom_scm_gunyah_rm_platform_ops);
 }
@@ -300,6 +306,7 @@ static int gunyah_mem_test_init(struct kunit *test)
 static void gunyah_mem_test_exit(struct kunit *test)
 {
 	gunyah_rm_unregister_platform_ops(&qcom_scm_gunyah_rm_platform_ops);
+	xa_destroy(&gunyah_vm_hlos_2m);
 	xa_destroy(&t.owners);
 	xa_destroy(&t.rm.call_xarray);
 }
@@ -1265,6 +1272,91 @@ static void ordinary_memory_pieces_fit_the_budget(struct kunit *test)
 	gunyah_vm_pieces = held;
 }
 
+/* Stage-2 L3 guard: 2 MiB aligned costs 0, shared 2 MiB frames deduplicate, refusal rolls back, give restores. */
+static void pool_l3_guard(struct kunit *test)
+{
+	struct gunyah_vm *ghvm = test_vm(test, "gunyah_l3_vm");
+	struct gunyah_rm_mem_entry e_aligned = {
+		.phys_addr = cpu_to_le64(SZ_2M * 10),
+		.size = cpu_to_le64(SZ_2M),
+	};
+	struct gunyah_rm_mem_entry e_sub1 = {
+		.phys_addr = cpu_to_le64(SZ_2M * 20),
+		.size = cpu_to_le64(SZ_64K),
+	};
+	struct gunyah_rm_mem_entry e_sub2 = {
+		.phys_addr = cpu_to_le64(SZ_2M * 20 + SZ_64K),
+		.size = cpu_to_le64(SZ_64K),
+	};
+	struct gunyah_rm_mem_entry e_over[2] = {
+		{ .phys_addr = cpu_to_le64(SZ_2M * 30), .size = cpu_to_le64(SZ_64K) },
+		{ .phys_addr = cpu_to_le64(SZ_2M * 31), .size = cpu_to_le64(SZ_64K) },
+	};
+	struct gunyah_rm_mem_parcel p_aligned = { .mem_entries = &e_aligned, .n_mem_entries = 1 };
+	struct gunyah_rm_mem_parcel p_sub1 = { .mem_entries = &e_sub1, .n_mem_entries = 1 };
+	struct gunyah_rm_mem_parcel p_sub2 = { .mem_entries = &e_sub2, .n_mem_entries = 1 };
+	struct gunyah_rm_mem_parcel p_over = { .mem_entries = e_over, .n_mem_entries = 2 };
+
+	gunyah_vm_l3_max = 4;
+	/* Aligned 2 MiB parcel at 2 MiB GPA needs 0 stage-2 L3 tables. */
+	KUNIT_EXPECT_EQ(test, 0, gunyah_vm_l3_take(ghvm, SZ_2M >> PAGE_SHIFT, &p_aligned));
+	KUNIT_EXPECT_EQ(test, gunyah_vm_l3_all(), 0);
+	gunyah_vm_l3_give(SZ_2M >> PAGE_SHIFT, &p_aligned);
+
+	/* First sub-2 MiB parcel: 1 HLOS frame + 1 guest block = 2 L3 tables. */
+	KUNIT_EXPECT_EQ(test, 0, gunyah_vm_l3_take(ghvm, SZ_2M >> PAGE_SHIFT, &p_sub1));
+	KUNIT_EXPECT_EQ(test, gunyah_vm_l3_all(), 2);
+
+	/* Second parcel in the same 2 MiB physical frame: HLOS frame deduplicates (+0 HLOS, +1 guest = 3). */
+	KUNIT_EXPECT_EQ(test, 0, gunyah_vm_l3_take(ghvm, (SZ_2M * 2) >> PAGE_SHIFT, &p_sub2));
+	KUNIT_EXPECT_EQ(test, gunyah_vm_l3_all(), 3);
+
+	/* Refusal past max (3 + 2 HLOS + 1 guest = 6 > 4) rolls back xarray and counters cleanly. */
+	KUNIT_EXPECT_EQ(test, -E2BIG, gunyah_vm_l3_take(ghvm, (SZ_2M * 3) >> PAGE_SHIFT, &p_over));
+	KUNIT_EXPECT_EQ(test, gunyah_vm_l3_all(), 3);
+	KUNIT_EXPECT_NULL(test, xa_load(&gunyah_vm_hlos_2m, 30));
+	KUNIT_EXPECT_NULL(test, xa_load(&gunyah_vm_hlos_2m, 31));
+
+	/* Give restores both counters and erases the xarray entry once the last holder leaves. */
+	gunyah_vm_l3_give(SZ_2M >> PAGE_SHIFT, &p_sub1);
+	KUNIT_EXPECT_EQ(test, gunyah_vm_l3_all(), 2);
+	KUNIT_EXPECT_NOT_NULL(test, xa_load(&gunyah_vm_hlos_2m, 20));
+	gunyah_vm_l3_give((SZ_2M * 2) >> PAGE_SHIFT, &p_sub2);
+	KUNIT_EXPECT_EQ(test, gunyah_vm_l3_all(), 0);
+	KUNIT_EXPECT_TRUE(test, xa_empty(&gunyah_vm_hlos_2m));
+
+	/* Uncertain owner records lost L3 tables while keeping them counted. */
+	KUNIT_EXPECT_EQ(test, 0, gunyah_vm_l3_take(ghvm, SZ_2M >> PAGE_SHIFT, &p_sub1));
+	gunyah_vm_l3_uncertain(SZ_2M >> PAGE_SHIFT, &p_sub1);
+	KUNIT_EXPECT_EQ(test, gunyah_vm_l3_all(), 2);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(gunyah_vm_l3_lost), 2);
+	gunyah_vm_l3_give(SZ_2M >> PAGE_SHIFT, &p_sub1);
+
+	/* Ordinary-file early L3 check deduplicates non-adjacent runs in the same 2 MiB frames. */
+	{
+		struct gunyah_vm_pool_mem *omem;
+		u32 need = 0, held = 0;
+
+		omem = kunit_kzalloc(test, struct_size(omem, block, 4), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, omem);
+		omem->nr_blocks = 4;
+		omem->size = 4 * PAGE_SIZE;
+		omem->ordinary = true;
+		omem->shift = PAGE_SHIFT;
+		/* Alternating between two 2 MiB frames (40 and 41): 2 HLOS + 1 guest = 3 L3 tables. */
+		omem->block[0] = SZ_2M * 40;
+		omem->block[1] = SZ_2M * 41;
+		omem->block[2] = SZ_2M * 40 + PAGE_SIZE * 2;
+		omem->block[3] = SZ_2M * 41 + PAGE_SIZE * 2;
+		gunyah_vm_l3_max = 3;
+		KUNIT_EXPECT_TRUE(test, gunyah_vm_ordinary_l3_fit(omem, &need, &held));
+		KUNIT_EXPECT_EQ(test, need, 3);
+		KUNIT_EXPECT_EQ(test, held, 0);
+		gunyah_vm_l3_max = 2;
+		KUNIT_EXPECT_FALSE(test, gunyah_vm_ordinary_l3_fit(omem, &need, &held));
+	}
+}
+
 static struct kunit_case gunyah_mem_test_cases[] = {
 	KUNIT_CASE(startup_error_state_lifetime),
 	KUNIT_CASE(qtvm_cma_quarantine_keeps_file),
@@ -1292,6 +1384,7 @@ static struct kunit_case gunyah_mem_test_cases[] = {
 	KUNIT_CASE(ordinary_memory_falls_back_to_smaller_blocks),
 	KUNIT_CASE(ordinary_memory_compacts_at_most_once),
 	KUNIT_CASE(ordinary_memory_pieces_fit_the_budget),
+	KUNIT_CASE(pool_l3_guard),
 	KUNIT_CASE(gup_lost_lend_reply),
 	KUNIT_CASE(gup_refused_lend),
 	KUNIT_CASE(gup_repeated_teardown),
