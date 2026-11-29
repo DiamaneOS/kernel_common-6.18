@@ -1257,16 +1257,16 @@ static void ordinary_memory_falls_back_to_smaller_blocks(struct kunit *test)
 static void ordinary_memory_compacts_at_most_once(struct kunit *test)
 {
 	struct gunyah_vm_pool_mem *mem;
-	unsigned int before = gunyah_vm_ordinary_compactions;
+	int before = atomic_read(&gunyah_vm_ordinary_compactions);
 	size_t pieces;
 
 	mem = test_ordinary(test, SZ_4M, -1, &pieces);
-	KUNIT_EXPECT_LE(test, gunyah_vm_ordinary_compactions - before, 1);
+	KUNIT_EXPECT_LE(test, atomic_read(&gunyah_vm_ordinary_compactions) - before, 1);
 	gunyah_vm_ordinary_free(mem, mem->nr_blocks);
 	kvfree(mem);
-	before = gunyah_vm_ordinary_compactions;
+	before = atomic_read(&gunyah_vm_ordinary_compactions);
 	mem = test_ordinary(test, SZ_1M, (int)pageblock_order - 1, &pieces);
-	KUNIT_EXPECT_EQ(test, gunyah_vm_ordinary_compactions, before);
+	KUNIT_EXPECT_EQ(test, atomic_read(&gunyah_vm_ordinary_compactions), before);
 	gunyah_vm_ordinary_free(mem, mem->nr_blocks);
 	kvfree(mem);
 }
