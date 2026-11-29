@@ -17,6 +17,9 @@
  * is in the slot now waits like any new card. The same holds awake: a card
  * detect event since the card was last known unchanged drops it before the
  * detect work's status check, so the card in the slot gets no command at all.
+ * From the interrupt itself until that detect work has decided, no request of
+ * any kind reaches the host while the hold is set, so a card swapped within the
+ * debounce time gets neither a command nor data of a running VM.
  * The prescan power-up of a removable host at its start is skipped while held.
  *
  * The hold is set at boot and stays set until userspace clears it. On Android,
@@ -60,6 +63,11 @@ static atomic_t cd_events[HOLD_HOSTS];
 static int cd_events_at_off[HOLD_HOSTS];
 /* The count up to which the host's working card is known unchanged. Under the host's claim. */
 static int cd_events_known[HOLD_HOSTS];
+/*
+ * Set from the card detect interrupt while the hold is set and a card works,
+ * cleared by the detect work's decision. Requests are refused meanwhile.
+ */
+static atomic_t cd_pending[HOLD_HOSTS];
 
 static bool held_removable(struct mmc_host *host)
 {
@@ -69,8 +77,26 @@ static bool held_removable(struct mmc_host *host)
 /* _mmc_detect_change() for a card detect event (cd_irq). */
 void mmc_sd_hold_cd_event(struct mmc_host *host)
 {
+	if (host->index < 0 || host->index >= HOLD_HOSTS)
+		return;
+	atomic_inc(&cd_events[host->index]);
+	/* Only a flag: the card may be going away while this runs, so it is not touched here. */
+	if (held_removable(host) && READ_ONCE(host->bus_ops))
+		atomic_set(&cd_pending[host->index], 1);
+}
+
+/* __mmc_start_request(): whether a card detect event waits for its detect work while the hold is set. */
+bool mmc_sd_hold_pending(struct mmc_host *host)
+{
+	return host->index >= 0 && host->index < HOLD_HOSTS &&
+	       atomic_read(&cd_pending[host->index]);
+}
+
+/* _mmc_detect_card_removed() after it marked the dropped card removed: its requests fail by themselves now. */
+void mmc_sd_hold_decided(struct mmc_host *host)
+{
 	if (host->index >= 0 && host->index < HOLD_HOSTS)
-		atomic_inc(&cd_events[host->index]);
+		atomic_set(&cd_pending[host->index], 0);
 }
 
 /* _mmc_sd_suspend() after it powered the card off. Under the host's claim. */
@@ -105,8 +131,10 @@ bool mmc_sd_hold_card_moved(struct mmc_host *host)
 /* mmc_rescan() after it attached a card, under the host's claim: the card is known as of now. */
 void mmc_sd_hold_card_known(struct mmc_host *host)
 {
-	if (host->index >= 0 && host->index < HOLD_HOSTS)
+	if (host->index >= 0 && host->index < HOLD_HOSTS) {
 		WRITE_ONCE(cd_events_known[host->index], atomic_read(&cd_events[host->index]));
+		atomic_set(&cd_pending[host->index], 0);
+	}
 }
 
 /*
@@ -131,6 +159,8 @@ bool mmc_sd_hold_detect_moved(struct mmc_host *host)
 		return true;
 	}
 	WRITE_ONCE(cd_events_known[host->index], events);
+	/* Decided that the card stays: its requests, the status check next, go through. */
+	atomic_set(&cd_pending[host->index], 0);
 	return false;
 }
 
@@ -146,6 +176,8 @@ bool mmc_sd_hold_prescan(struct mmc_host *host)
  */
 bool mmc_sd_hold_new_card(struct mmc_host *host)
 {
+	/* No card works on this host here: nothing is left to refuse. */
+	mmc_sd_hold_decided(host);
 	if (!mmc_card_is_removable(host) || !READ_ONCE(hold_new_sd))
 		return false;
 

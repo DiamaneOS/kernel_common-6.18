@@ -8,12 +8,14 @@
  * waits. A card powered off while held is not resumed after a card detect
  * event. A working card that sees a card detect event while held is dropped
  * before the status check, so a card swapped within the debounce time gets no
- * command.
+ * command, and no request of any kind reaches the host from the card detect
+ * interrupt until the detect work has decided.
  */
 
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/mmc/core.h>
+#include <linux/mmc/mmc.h>
 #include <linux/string.h>
 
 #include "card.h"
@@ -265,6 +267,91 @@ static void hold_test_card_event_awake(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, mmc_card_removed(card));
 }
 
+/* One status command through the host's request path, as the block layer or the detect work sends it. */
+static int hold_test_command(struct mmc_host *host)
+{
+	struct mmc_command cmd = { .opcode = MMC_SEND_STATUS, .arg = 1 << 16,
+				   .flags = MMC_RSP_R1 | MMC_CMD_AC };
+
+	mmc_claim_host(host);
+	mmc_wait_for_cmd(host, &cmd, 0);
+	mmc_release_host(host);
+	return cmd.error;
+}
+
+static void hold_test_no_request_before_the_detect_decides(struct kunit *test)
+{
+	struct hold_test_slot *slot;
+	struct mmc_card *card;
+	struct mmc_host *host;
+	int commands;
+
+	hold_set(0);
+	host = hold_test_host(test, true);
+	slot = mmc_priv(host);
+	card = kunit_kzalloc(test, sizeof(*card), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, card);
+	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, hold_test_unplug, host));
+	host->card = card;
+	host->bus_ops = &hold_test_bus_ops;
+	mmc_sd_hold_card_known(host);
+	hold_set(1);
+
+	/* Locked, no event: requests reach the card as before. */
+	commands = atomic_read(&slot->commands);
+	hold_test_command(host);
+	KUNIT_EXPECT_EQ(test, commands + 1, atomic_read(&slot->commands));
+
+	/* The card detect interrupt: nothing reaches the slot until the detect work has decided. */
+	mmc_sd_hold_cd_event(host);
+	commands = atomic_read(&slot->commands);
+	KUNIT_EXPECT_EQ(test, -ENOMEDIUM, hold_test_command(host));
+	KUNIT_EXPECT_EQ(test, -ENOMEDIUM, hold_test_command(host));
+	KUNIT_EXPECT_EQ(test, commands, atomic_read(&slot->commands));
+
+	/* The decision drops the card, and its requests still fail without a command. */
+	KUNIT_EXPECT_EQ(test, 1, _mmc_detect_card_removed(host));
+	KUNIT_EXPECT_EQ(test, -ENOMEDIUM, hold_test_command(host));
+	KUNIT_EXPECT_EQ(test, commands, atomic_read(&slot->commands));
+
+	/* With the card gone, the next card's setup is not refused by the old event. */
+	host->card = NULL;
+	host->bus_ops = NULL;
+	hold_test_command(host);
+	KUNIT_EXPECT_EQ(test, commands + 1, atomic_read(&slot->commands));
+}
+
+static void hold_test_unlock_before_the_detect_lets_requests_through(struct kunit *test)
+{
+	struct hold_test_slot *slot;
+	struct mmc_card *card;
+	struct mmc_host *host;
+	int commands;
+
+	hold_set(0);
+	host = hold_test_host(test, true);
+	slot = mmc_priv(host);
+	card = kunit_kzalloc(test, sizeof(*card), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, card);
+	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, hold_test_unplug, host));
+	host->card = card;
+	host->bus_ops = &hold_test_bus_ops;
+	mmc_sd_hold_card_known(host);
+	hold_set(1);
+	mmc_sd_hold_cd_event(host);
+	commands = atomic_read(&slot->commands);
+	KUNIT_EXPECT_EQ(test, -ENOMEDIUM, hold_test_command(host));
+
+	/* Unlocked before the detect work ran: it decides as on stock, and the card keeps working. */
+	hold_set(0);
+	hold_test_alive_calls = 0;
+	KUNIT_EXPECT_EQ(test, 0, _mmc_detect_card_removed(host));
+	KUNIT_EXPECT_EQ(test, 1, hold_test_alive_calls);
+	hold_test_command(host);
+	KUNIT_EXPECT_EQ(test, commands + 1, atomic_read(&slot->commands));
+	KUNIT_EXPECT_FALSE(test, mmc_card_removed(card));
+}
+
 static int hold_test_write(const char *text)
 {
 	char buf[8];
@@ -301,6 +388,8 @@ static struct kunit_case hold_test_cases[] = {
 	KUNIT_CASE(hold_test_held_host_not_powered_at_start),
 	KUNIT_CASE(hold_test_card_event_while_off),
 	KUNIT_CASE(hold_test_card_event_awake),
+	KUNIT_CASE(hold_test_no_request_before_the_detect_decides),
+	KUNIT_CASE(hold_test_unlock_before_the_detect_lets_requests_through),
 	{}
 };
 
