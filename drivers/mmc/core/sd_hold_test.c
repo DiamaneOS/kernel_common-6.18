@@ -6,13 +6,17 @@
  * them. A held removable host must get no command and no prescan power-up, a
  * non-removable one is never held, and clearing the hold starts a card that
  * waits. A card powered off while held is not resumed after a card detect
- * event.
+ * event. A working card that sees a card detect event while held is dropped
+ * before the status check, so a card swapped within the debounce time gets no
+ * command.
  */
 
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/mmc/core.h>
 #include <linux/string.h>
+
+#include "card.h"
 
 struct hold_test_slot {
 	atomic_t commands;
@@ -198,6 +202,69 @@ static void hold_test_card_event_while_off(struct kunit *test)
 	hold_test_commands(host);
 }
 
+static int hold_test_alive_calls;
+
+static void hold_test_bus_remove(struct mmc_host *host)
+{
+}
+
+static void hold_test_bus_detect(struct mmc_host *host)
+{
+}
+
+static int hold_test_bus_alive(struct mmc_host *host)
+{
+	hold_test_alive_calls++;
+	return 0;
+}
+
+static const struct mmc_bus_ops hold_test_bus_ops = {
+	.remove	= hold_test_bus_remove,
+	.detect	= hold_test_bus_detect,
+	.alive	= hold_test_bus_alive,
+};
+
+static void hold_test_unplug(void *data)
+{
+	struct mmc_host *host = data;
+
+	host->bus_ops = NULL;
+	host->card = NULL;
+}
+
+static void hold_test_card_event_awake(struct kunit *test)
+{
+	struct mmc_card *card;
+	struct mmc_host *host;
+
+	hold_set(0);
+	host = hold_test_host(test, true);
+	card = kunit_kzalloc(test, sizeof(*card), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, card);
+	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, hold_test_unplug, host));
+	/* A working card, attached by the rescan. */
+	host->card = card;
+	host->bus_ops = &hold_test_bus_ops;
+	mmc_sd_hold_card_known(host);
+	hold_test_alive_calls = 0;
+
+	/* Unlocked, an event is followed by the status check as on stock. */
+	mmc_sd_hold_cd_event(host);
+	KUNIT_EXPECT_EQ(test, 0, _mmc_detect_card_removed(host));
+	KUNIT_EXPECT_EQ(test, 1, hold_test_alive_calls);
+
+	/* Locked, no event since the card was known: it keeps working. */
+	hold_set(1);
+	KUNIT_EXPECT_EQ(test, 0, _mmc_detect_card_removed(host));
+	KUNIT_EXPECT_EQ(test, 2, hold_test_alive_calls);
+
+	/* Locked, the card detect event of a swap: no status check reaches the slot. */
+	mmc_sd_hold_cd_event(host);
+	KUNIT_EXPECT_EQ(test, 1, _mmc_detect_card_removed(host));
+	KUNIT_EXPECT_EQ(test, 2, hold_test_alive_calls);
+	KUNIT_EXPECT_TRUE(test, mmc_card_removed(card));
+}
+
 static int hold_test_write(const char *text)
 {
 	char buf[8];
@@ -233,6 +300,7 @@ static struct kunit_case hold_test_cases[] = {
 	KUNIT_CASE(hold_test_sysctl),
 	KUNIT_CASE(hold_test_held_host_not_powered_at_start),
 	KUNIT_CASE(hold_test_card_event_while_off),
+	KUNIT_CASE(hold_test_card_event_awake),
 	{}
 };
 

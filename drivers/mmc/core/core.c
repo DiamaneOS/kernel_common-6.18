@@ -2165,6 +2165,12 @@ int _mmc_detect_card_removed(struct mmc_host *host)
 	if (!host->card || mmc_card_removed(host->card))
 		return 1;
 
+	/* DiamaneOS: no command to a card that may have been swapped while held (sd_hold.c). */
+	if (mmc_sd_hold_detect_moved(host)) {
+		mmc_card_set_removed(host->card);
+		return 1;
+	}
+
 	ret = host->bus_ops->alive(host);
 
 	/*
@@ -2347,6 +2353,8 @@ void mmc_rescan(struct work_struct *work)
 	 * the card init as those are excepted.
 	 */
 	host->err_stats[MMC_ERR_CMD_TIMEOUT] = 0;
+	if (host->bus_ops)
+		mmc_sd_hold_card_known(host); /* DiamaneOS: sd_hold.c */
 	mmc_release_host(host);
 
  out:
