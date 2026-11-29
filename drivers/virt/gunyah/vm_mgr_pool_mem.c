@@ -44,9 +44,10 @@
  *
  * The decode service's VM is the one VM of GUNYAH_VM_POOL_MAX_FILE. While no
  * file of that size is held (that VM restarts, or has not started yet), a
- * smaller file is refused when it would leave less than that free, so the
- * other VMs (cards and OBB images) never take that VM's room. reserved_bytes
- * shows what is held back now.
+ * smaller file is refused when it would leave less than that VM needs in all
+ * (GUNYAH_VM_POOL_DECODE_RESERVE: its RAM, firmware region and bounce
+ * buffers) free, so the other VMs (cards and OBB images) never take that VM's
+ * room. reserved_bytes shows what is held back now.
  *
  * The same directory has the resource counts of all VMs together: vm_pieces
  * and vm_pieces_max for physically separate pieces, and vm_l3_tables and
@@ -81,6 +82,11 @@
 #define GUNYAH_VM_POOL_BLOCK_PAGES	(GUNYAH_VM_POOL_BLOCK >> PAGE_SHIFT)
 /* The largest VM the pool is sized for: the decode service VM. */
 #define GUNYAH_VM_POOL_MAX_FILE		(SZ_256M + SZ_32M)
+/*
+ * What the decode service's VM takes from the pool in all: its RAM file, then
+ * its firmware region (4 MiB) and its bounce buffers (6 MiB).
+ */
+#define GUNYAH_VM_POOL_DECODE_RESERVE	(GUNYAH_VM_POOL_MAX_FILE + SZ_4M + SZ_6M)
 
 /*
  * The pieces all VMs together may hold by default. The FP6 resource manager
@@ -556,16 +562,16 @@ static const struct file_operations gunyah_vm_pool_mem_fops = {
 };
 
 /*
- * The bytes a file of @size must leave free: GUNYAH_VM_POOL_MAX_FILE while no
- * file of that size is held and the pool could hold one, else none. Under the
- * pool's lock.
+ * The bytes a file of @size must leave free: GUNYAH_VM_POOL_DECODE_RESERVE
+ * while no file of GUNYAH_VM_POOL_MAX_FILE is held and the pool could hold the
+ * decode service's VM, else none. Under the pool's lock.
  */
 static u64 gunyah_vm_pool_reserved(struct gunyah_vm_pool *pool, u64 size)
 {
 	if (pool->largest || size == GUNYAH_VM_POOL_MAX_FILE ||
-	    (u64)pool->size < GUNYAH_VM_POOL_MAX_FILE + (u64)atomic64_read(&pool->lost))
+	    (u64)pool->size < GUNYAH_VM_POOL_DECODE_RESERVE + (u64)atomic64_read(&pool->lost))
 		return 0;
-	return GUNYAH_VM_POOL_MAX_FILE;
+	return GUNYAH_VM_POOL_DECODE_RESERVE;
 }
 
 /* Tests: the highest order tried (-1 for MAX_PAGE_ORDER), and the direct compactions asked so far. */
