@@ -217,6 +217,13 @@ static void __mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
 {
 	int err;
 
+	/* DiamaneOS: no request reaches a card that may have been swapped while held (sd_hold.c). */
+	if (mmc_sd_hold_pending(host)) {
+		mrq->cmd->error = -ENOMEDIUM;
+		mmc_request_done(host, mrq);
+		return;
+	}
+
 	/* Assumes host controller has been runtime resumed by mmc_claim_host */
 	err = mmc_retune(host);
 	if (err) {
@@ -2159,6 +2166,7 @@ int _mmc_detect_card_removed(struct mmc_host *host)
 	/* DiamaneOS: no command to a card that may have been swapped while held (sd_hold.c). */
 	if (mmc_sd_hold_detect_moved(host)) {
 		mmc_card_set_removed(host->card);
+		mmc_sd_hold_decided(host);
 		return 1;
 	}
 
