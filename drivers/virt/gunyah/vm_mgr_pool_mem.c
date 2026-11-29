@@ -576,7 +576,7 @@ static u64 gunyah_vm_pool_reserved(struct gunyah_vm_pool *pool, u64 size)
 
 /* Tests: the highest order tried (-1 for MAX_PAGE_ORDER), and the direct compactions asked so far. */
 static int gunyah_vm_ordinary_top = -1;
-static unsigned int gunyah_vm_ordinary_compactions;
+static atomic_t gunyah_vm_ordinary_compactions = ATOMIC_INIT(0);
 
 /* Zeroes and frees the first @n pages of an ordinary file: no VM's data stays behind. */
 static void gunyah_vm_ordinary_free(struct gunyah_vm_pool_mem *mem, unsigned long n)
@@ -618,7 +618,7 @@ static int gunyah_vm_ordinary_alloc(struct gunyah_vm_pool_mem *mem, unsigned int
 		page = alloc_pages(order ? fast : last, order);
 		if (!page && order == pageblock_order && !compacted) {
 			compacted = true;
-			gunyah_vm_ordinary_compactions++;
+			atomic_inc(&gunyah_vm_ordinary_compactions);
 			page = alloc_pages(GFP_HIGHUSER | __GFP_ZERO | __GFP_NOWARN | __GFP_NORETRY, order);
 		}
 		if (!page) {
@@ -776,8 +776,8 @@ static long gunyah_vm_ordinary_create_mem_fd(u64 size)
 		ret = fd;
 		goto free;
 	}
-	pr_info("%llu MiB for a VM from ordinary memory in %zu pieces, blocks of order %u at most, %u compactions asked\n",
-		size >> 20, pieces, top, gunyah_vm_ordinary_compactions);
+	pr_info("%llu MiB for a VM from ordinary memory in %zu pieces, blocks of order %u at most, %d compactions asked\n",
+		size >> 20, pieces, top, atomic_read(&gunyah_vm_ordinary_compactions));
 	return fd;
 
 free:
