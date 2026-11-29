@@ -14,8 +14,10 @@
  * across sleep: its power-off and resume keep it. But a card detect event while
  * it was powered off means it may have been swapped: while held, it is not
  * powered again and gets no command, it is dropped as removed, and whatever card
- * is in the slot now waits like any new card. The prescan power-up of a
- * removable host at its start is skipped while held.
+ * is in the slot now waits like any new card. The same holds awake: a card
+ * detect event since the card was last known unchanged drops it before the
+ * detect work's status check, so the card in the slot gets no command at all.
+ * The prescan power-up of a removable host at its start is skipped while held.
  *
  * The hold is set at boot and stays set until userspace clears it. On Android,
  * the system server sets security.hold_new_sd from the lock screen state and
@@ -56,6 +58,8 @@ static DEFINE_MUTEX(hold_lock);
 #define HOLD_HOSTS 16
 static atomic_t cd_events[HOLD_HOSTS];
 static int cd_events_at_off[HOLD_HOSTS];
+/* The count up to which the host's working card is known unchanged. Under the host's claim. */
+static int cd_events_known[HOLD_HOSTS];
 
 static bool held_removable(struct mmc_host *host)
 {
@@ -96,6 +100,38 @@ bool mmc_sd_hold_card_moved(struct mmc_host *host)
 		pr_info("%s: card may have been swapped while off, dropped (kernel.hold_new_sd)\n",
 			mmc_hostname(host));
 	return true;
+}
+
+/* mmc_rescan() after it attached a card, under the host's claim: the card is known as of now. */
+void mmc_sd_hold_card_known(struct mmc_host *host)
+{
+	if (host->index >= 0 && host->index < HOLD_HOSTS)
+		WRITE_ONCE(cd_events_known[host->index], atomic_read(&cd_events[host->index]));
+}
+
+/*
+ * _mmc_detect_card_removed() before its status check, under the host's claim:
+ * true when the hold is set and a card detect event came since the card was
+ * known unchanged, so the card in the slot may be another one and gets no
+ * command. Without the hold the card is known as of now.
+ */
+bool mmc_sd_hold_detect_moved(struct mmc_host *host)
+{
+	int events;
+
+	if (!mmc_card_is_removable(host))
+		return false;
+	if (host->index < 0 || host->index >= HOLD_HOSTS)
+		return READ_ONCE(hold_new_sd);
+	events = atomic_read(&cd_events[host->index]);
+	if (READ_ONCE(hold_new_sd) && events != READ_ONCE(cd_events_known[host->index])) {
+		if (__ratelimit(&hold_log))
+			pr_info("%s: card may have been swapped, dropped (kernel.hold_new_sd)\n",
+				mmc_hostname(host));
+		return true;
+	}
+	WRITE_ONCE(cd_events_known[host->index], events);
+	return false;
 }
 
 /* mmc_start_host(): no prescan power-up of a removable host while held. */
