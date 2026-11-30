@@ -10,13 +10,13 @@
  * card, so a held card starts as if just inserted. Hosts with
  * MMC_CAP_NONREMOVABLE (eMMC, soldered SDIO chips) are never held.
  *
- * A card that was already working when the hold was set keeps working, also
- * across sleep: its power-off and resume keep it. But a card detect event while
- * it was powered off means it may have been swapped: while held, it is not
- * powered again and gets no command, it is dropped as removed, and whatever card
- * is in the slot now waits like any new card. The same holds awake: a card
- * detect event since the card was last known unchanged drops it before the
- * detect work's status check, so the card in the slot gets no command at all.
+ * A card that was already working when the hold was set keeps working while
+ * awake. Once a removable card is powered off for system suspend while held,
+ * it is not powered again on resume and gets no command, it is dropped as
+ * removed, and whatever card is in the slot waits for unlock like any new card.
+ * While awake, a card detect event since the card was last known unchanged
+ * drops it before the detect work's status check, so the card in the slot gets
+ * no command at all.
  * From the interrupt itself until that detect work has decided, no request of
  * any kind reaches the host while the hold is set, so a card swapped within the
  * debounce time gets neither a command nor data of a running VM.
@@ -54,14 +54,11 @@ static struct ratelimit_state hold_log =
 static DEFINE_MUTEX(hold_lock);
 
 /*
- * Per host (by its index): the card detect events seen, and their count when
- * the host's card was powered off. Hosts above the table are never held across
- * a power-off: their card is treated as moved.
+ * Per host (by its index): the card detect events seen, and the count up to
+ * which the host's working card is known unchanged. Under the host's claim.
  */
 #define HOLD_HOSTS 16
 static atomic_t cd_events[HOLD_HOSTS];
-static int cd_events_at_off[HOLD_HOSTS];
-/* The count up to which the host's working card is known unchanged. Under the host's claim. */
 static int cd_events_known[HOLD_HOSTS];
 /*
  * Set from the card detect interrupt while the hold is set and a card works,
@@ -102,15 +99,13 @@ void mmc_sd_hold_decided(struct mmc_host *host)
 /* _mmc_sd_suspend() after it powered the card off. Under the host's claim. */
 void mmc_sd_hold_card_off(struct mmc_host *host)
 {
-	if (host->index >= 0 && host->index < HOLD_HOSTS)
-		cd_events_at_off[host->index] = atomic_read(&cd_events[host->index]);
 }
 
 /*
  * _mmc_sd_resume() before it powers the card on, under the host's claim: true
- * when the card must not be resumed, because the hold is set and a card detect
- * event came while it was off. A card detect interrupt that came in sleep runs
- * first, so its event is counted.
+ * when the card must not be resumed, because the hold is set and the card was
+ * powered off across sleep. Drop the card unpowered so it gets no command while
+ * held and whatever card is in the slot waits for unlock like any new card.
  */
 bool mmc_sd_hold_card_moved(struct mmc_host *host)
 {
@@ -118,12 +113,8 @@ bool mmc_sd_hold_card_moved(struct mmc_host *host)
 		return false;
 	if (host->slot.cd_irq >= 0)
 		synchronize_irq(host->slot.cd_irq);
-	if (host->index < 0 || host->index >= HOLD_HOSTS)
-		return true;
-	if (atomic_read(&cd_events[host->index]) == cd_events_at_off[host->index])
-		return false;
 	if (__ratelimit(&hold_log))
-		pr_info("%s: card may have been swapped while off, dropped (kernel.hold_new_sd)\n",
+		pr_info("%s: card powered off while held, dropped (kernel.hold_new_sd)\n",
 			mmc_hostname(host));
 	return true;
 }
