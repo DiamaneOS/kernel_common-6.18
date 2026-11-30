@@ -134,6 +134,9 @@ static void hold_test_non_removable_never_held(struct kunit *test)
 	KUNIT_EXPECT_GT(test, hold_test_commands(host), 0);
 	/* Its prescan power-up as on stock. */
 	KUNIT_EXPECT_GT(test, atomic_read(&((struct hold_test_slot *)mmc_priv(host))->power_ups), 0);
+	/* Non-removable hosts are never dropped on resume while held. */
+	mmc_sd_hold_card_off(host);
+	KUNIT_EXPECT_FALSE(test, mmc_sd_hold_card_moved(host));
 }
 
 static void hold_test_card_taken_out_while_held(struct kunit *test)
@@ -185,17 +188,13 @@ static void hold_test_card_event_while_off(struct kunit *test)
 	hold_set(1);
 	host = hold_test_host(test, true);
 
-	/* A card that stayed: no card detect event while it was off. */
+	/* Any removable card powered off while held is dropped on resume, even without a CD event. */
 	mmc_sd_hold_card_off(host);
-	KUNIT_EXPECT_FALSE(test, mmc_sd_hold_card_moved(host));
+	KUNIT_EXPECT_TRUE(test, mmc_sd_hold_card_moved(host));
 
-	/* A card detect event while it was off: it may have been swapped. */
+	/* A card detect event while off also drops the card. */
 	mmc_detect_change(host, 0);
 	KUNIT_EXPECT_TRUE(test, mmc_sd_hold_card_moved(host));
-	/* Rescans of the host itself are no card detect event. */
-	mmc_sd_hold_card_off(host);
-	_mmc_detect_change(host, 0, false);
-	KUNIT_EXPECT_FALSE(test, mmc_sd_hold_card_moved(host));
 
 	/* Unlocked, a card resumes as on stock (its CID is compared). */
 	mmc_detect_change(host, 0);
