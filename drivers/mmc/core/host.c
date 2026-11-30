@@ -38,6 +38,16 @@ static DEFINE_IDA(mmc_host_ida);
 static int mmc_host_class_prepare(struct device *dev)
 {
 	struct mmc_host *host = cls_dev_to_mmc_host(dev);
+	int ret = 0;
+
+	/*
+	 * DiamaneOS: keep removable card-detect IRQs armed across system
+	 * suspend so physical swaps during sleep are observed.
+	 */
+	if (mmc_card_is_removable(host) && host->slot.cd_irq >= 0) {
+		host->caps |= MMC_CAP_CD_WAKE;
+		mmc_gpio_set_cd_wake(host, true);
+	}
 
 	/*
 	 * It's safe to access the bus_ops pointer, as both userspace and the
@@ -48,15 +58,18 @@ static int mmc_host_class_prepare(struct device *dev)
 
 	/* Validate conditions for system suspend. */
 	if (host->bus_ops->pre_suspend)
-		return host->bus_ops->pre_suspend(host);
+		ret = host->bus_ops->pre_suspend(host);
+	if (ret)
+		mmc_gpio_set_cd_wake(host, false);
 
-	return 0;
+	return ret;
 }
 
 static void mmc_host_class_complete(struct device *dev)
 {
 	struct mmc_host *host = cls_dev_to_mmc_host(dev);
 
+	mmc_gpio_set_cd_wake(host, false);
 	_mmc_detect_change(host, 0, false);
 }
 
